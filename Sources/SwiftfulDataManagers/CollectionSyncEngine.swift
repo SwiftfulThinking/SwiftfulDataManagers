@@ -65,6 +65,8 @@ public final class CollectionSyncEngine<T: DataSyncModelProtocol> {
     private var listenerRetryCount: Int = 0
     private var listenerRetryTask: Task<Void, Never>?
     private var currentQuery: QueryBuilder?
+    private var localSaveTask: Task<Void, Never>?
+    private var needsLocalSave: Bool = false
 
     // MARK: - Initialization
 
@@ -97,6 +99,24 @@ public final class CollectionSyncEngine<T: DataSyncModelProtocol> {
         } else {
             self.local = nil
         }
+    }
+
+    /// Initialize the CollectionSyncEngine around an existing local persistence.
+    ///
+    /// For tests, which cannot use the SwiftData store that the public initializer creates.
+    internal init(
+        remote: any RemoteCollectionService<T>,
+        managerKey: String,
+        local: any LocalCollectionPersistence<T>,
+        logger: (any DataSyncLogger)? = nil
+    ) {
+        self.remote = remote
+        self.managerKey = managerKey
+        self.enableLocalPersistence = true
+        self.logger = logger
+        self.local = local
+        self.currentCollection = (try? local.getCollection(managerKey: managerKey)) ?? []
+        self.pendingWrites = (try? local.getPendingWrites(managerKey: managerKey)) ?? []
     }
 
     // MARK: - Lifecycle
@@ -163,9 +183,7 @@ public final class CollectionSyncEngine<T: DataSyncModelProtocol> {
 
             // Clear local persistence
             if enableLocalPersistence {
-                Task {
-                    try? await local?.saveCollection(managerKey: managerKey, [])
-                }
+                scheduleLocalSave()
                 try? local?.savePendingWrites(managerKey: managerKey, [])
             }
 
@@ -592,10 +610,37 @@ public final class CollectionSyncEngine<T: DataSyncModelProtocol> {
     private func handleCollectionUpdate(_ collection: [T]) {
         currentCollection = collection
 
-        Task {
-            try? await local?.saveCollection(managerKey: managerKey, collection)
-        }
+        scheduleLocalSave()
         logger?.trackEvent(event: Event.collectionUpdated(key: managerKey, count: collection.count))
+    }
+
+    // MARK: - Private: Local Save
+
+    /// Saves `currentCollection` to local persistence, one save at a time.
+    ///
+    /// A full save rewrites every document, and a listener's first snapshot
+    /// delivers every document one after another. Starting a save for each
+    /// change therefore ran one full rewrite per document, all at once:
+    /// hundreds of concurrent rewrites for a collection of a few hundred
+    /// documents, enough to hold up the app's other background work for
+    /// seconds.
+    ///
+    /// Changes that arrive while a save is running are covered by a single
+    /// follow-up save. Each save reads the collection as it starts, so the last
+    /// one always stores the latest collection.
+    private func scheduleLocalSave() {
+        guard let local else { return }
+
+        needsLocalSave = true
+        guard localSaveTask == nil else { return }
+
+        localSaveTask = Task(priority: .utility) {
+            while needsLocalSave {
+                needsLocalSave = false
+                try? await local.saveCollection(managerKey: managerKey, currentCollection)
+            }
+            localSaveTask = nil
+        }
     }
 
     // MARK: - Private: Bulk Load
@@ -679,9 +724,7 @@ public final class CollectionSyncEngine<T: DataSyncModelProtocol> {
                 }
 
                 // Save to local persistence
-                Task {
-                    try? await local?.saveCollection(managerKey: managerKey, currentCollection)
-                }
+                scheduleLocalSave()
             }
         } catch {
             logger?.trackEvent(event: Event.listenerFail(key: managerKey, error: error))
@@ -711,9 +754,7 @@ public final class CollectionSyncEngine<T: DataSyncModelProtocol> {
                 currentCollection.removeAll { $0.id == documentId }
 
                 // Save to local persistence
-                Task {
-                    try? await local?.saveCollection(managerKey: managerKey, currentCollection)
-                }
+                scheduleLocalSave()
             }
         } catch {
             logger?.trackEvent(event: Event.listenerFail(key: managerKey, error: error))
